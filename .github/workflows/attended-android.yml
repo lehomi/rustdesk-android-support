@@ -1,4 +1,5 @@
 name: Build Attended Android APK
+run-name: Android ARM64 pilot · ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
