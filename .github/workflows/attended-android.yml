@@ -1,0 +1,117 @@
+name: Build Attended Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      control-packages:
+        description: Comma-separated IDs of approved test apps. Leave empty for view-only.
+        type: string
+  push:
+    branches: [attended-android-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      android-only: true
+
+  arm64:
+    name: Build and verify ARM64 pilot APK
+    needs: bridge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ORG_GRADLE_PROJECT_attendedControlPackages: ${{ github.event_name == 'push' && vars.ATTENDED_CONTROL_PACKAGES || inputs.control-packages }}
+      VCPKG_CMAKE_VERSION: "4.3.0"
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux and Android build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake gcc-multilib g++-multilib libayatana-appindicator3-dev \
+            libasound2-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxdo-dev libxfixes-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+          echo "/usr/lib/jvm/java-17-openjdk-amd64/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK packages
+        run: sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.24.5"
+
+      - name: Apply upstream Flutter patch
+        run: |
+          flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
+          git -C "$flutter_root" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r28c
+          add-to-path: true
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: ${{ runner.temp }}/vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+          targets: aarch64-linux-android
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+
+      - name: Build ARM64 Rust library
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          bash flutter/build_android_deps.sh arm64-v8a
+          cargo install cargo-ndk --version 3.1.2 --locked
+          bash flutter/ndk_arm64.sh
+          jni=flutter/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$jni"
+          cp target/aarch64-linux-android/release/liblibrustdesk.so "$jni/librustdesk.so"
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$jni/"
+
+      - name: Build pilot APK with the runner debug key
+        working-directory: flutter
+        run: |
+          sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/' android/gradle.properties
+          sed -i 's/signingConfig signingConfigs.release/signingConfig signingConfigs.debug/' android/app/build.gradle
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+
+      - name: Verify and prepare APK
+        run: |
+          mkdir -p artifacts
+          apk=rustdesk-attended-arm64-pilot.apk
+          cp flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "artifacts/$apk"
+          cd artifacts
+          build_tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          test "$("$build_tools/aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")" = com.carriez.flutter_hbb.attended
+          unzip -p "$apk" lib/arm64-v8a/librustdesk.so >/dev/null
+          sha256sum "$apk" > SHA256SUMS
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-attended-arm64-pilot
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
