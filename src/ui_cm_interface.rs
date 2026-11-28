@@ -6,10 +6,12 @@ use crate::ipc::{self, Data};
 use crate::{clipboard::ClipboardSide, ipc::ClipboardNonFile};
 #[cfg(target_os = "windows")]
 use base::config::keys::*;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use base::config::keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW;
 #[cfg(not(any(target_os = "ios")))]
 use base::fs::serialize_transfer_job;
 use base::{
-    config::keys::{OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW, OPTION_FILE_TRANSFER_MAX_FILES},
+    config::keys::OPTION_FILE_TRANSFER_MAX_FILES,
     fs::{self, get_string, is_write_need_confirmation, new_send_confirm, DigestCheckResult},
     message_proto::*,
 };
@@ -21,7 +23,7 @@ use hbb_common::tokio::sync::mpsc::unbounded_channel;
 use hbb_common::tokio::sync::Mutex as TokioMutex;
 use hbb_common::{
     allow_err, bail,
-    config::{option2bool, Config},
+    config::Config,
     log,
     protobuf::Message as _,
     tokio::{
@@ -366,7 +368,10 @@ pub fn get_click_time() -> i64 {
 #[cfg(not(any(target_os = "ios")))]
 pub fn authorize(id: i32) {
     if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
-        client.authorized = true;
+        #[cfg(not(target_os = "android"))]
+        {
+            client.authorized = true;
+        }
         allow_err!(client.tx.send(Data::Authorize));
     };
 }
@@ -407,14 +412,14 @@ pub fn send_chat(id: i32, text: String) {
 #[cfg(not(any(target_os = "ios")))]
 pub fn switch_permission(id: i32, name: String, enabled: bool) {
     #[cfg(target_os = "android")]
-    let is_keyboard_permission = name == "keyboard";
+    if name != "keyboard" {
+        return;
+    }
     #[cfg(not(target_os = "android"))]
-    let is_keyboard_permission = false;
-    if !option2bool(
+    if !hbb_common::config::option2bool(
         OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
         &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-    ) && !is_keyboard_permission
-    {
+    ) {
         log::info!(
             "blocked cm switch_permission by policy, conn_id={}, permission={}, enabled={}",
             id,
@@ -431,17 +436,7 @@ pub fn switch_permission(id: i32, name: String, enabled: bool) {
 #[inline]
 #[cfg(target_os = "android")]
 pub fn switch_permission_all(name: String, enabled: bool) {
-    if name != "keyboard"
-        && !option2bool(
-            OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
-            &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-        )
-    {
-        log::info!(
-            "blocked cm switch_permission_all by policy, permission={}, enabled={}",
-            name,
-            enabled
-        );
+    if name != "keyboard" || enabled {
         return;
     }
     for (_, client) in CLIENTS.read().unwrap().iter() {

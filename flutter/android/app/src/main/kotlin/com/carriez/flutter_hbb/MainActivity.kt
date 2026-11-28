@@ -254,6 +254,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        MainService.revokeLocalAttendedControl()
         documentPicker.close()
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
@@ -290,6 +291,14 @@ class MainActivity : FlutterActivity() {
             if (documentPicker.handle(call, result)) return@setMethodCallHandler
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
+                "attendedControlRequested" -> {
+                    val id = call.argument<Int>("id")
+                    val enabled = call.argument<Boolean>("enabled")
+                    result.success(
+                        id != null && enabled != null && (!enabled || hasWindowFocus()) &&
+                                mainService?.attendedControlRequested(id, enabled) == true
+                    )
+                }
                 "init_service" -> {
                     Intent(activity, MainService::class.java).also {
                         bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
@@ -355,6 +364,10 @@ class MainActivity : FlutterActivity() {
                     Companion.flutterMethodChannel?.invokeMethod(
                         "on_state_changed",
                         mapOf("name" to "media", "value" to MainService.isReady.toString())
+                    )
+                    Companion.flutterMethodChannel?.invokeMethod(
+                        "on_state_changed",
+                        mapOf("name" to "attended_capture", "value" to MainService.isStart.toString())
                     )
                     result.success(true)
                 }

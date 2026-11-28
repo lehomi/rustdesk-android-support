@@ -15,7 +15,6 @@ import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
-import '../mobile/widgets/android_file_transfer_setup.dart';
 import '../utils/android_documents.dart';
 import 'model.dart';
 
@@ -49,6 +48,10 @@ class ServerModel with ChangeNotifier {
   final tabController = DesktopTabController(tabType: DesktopTabType.cm);
 
   final List<Client> _clients = [];
+  bool _attendedCapture = false;
+  int? _attendedControlId;
+  ({int id, Completer<bool> confirmed})? _attendedControlGrant;
+  bool _attendedControlPending = false;
 
   Timer? cmHiddenTimer;
 
@@ -82,7 +85,7 @@ class ServerModel with ChangeNotifier {
     return _verificationMethod;
   }
 
-  String get approveMode => _approveMode;
+  String get approveMode => isAndroid ? 'click' : _approveMode;
 
   setVerificationMethod(String method) async {
     await bind.mainSetOption(key: kOptionVerificationMethod, value: method);
@@ -332,6 +335,7 @@ class ServerModel with ChangeNotifier {
   }
 
   toggleInput() async {
+    if (isAndroid) return;
     if (clients.any((c) => !c.disconnected)) {
       await showClientsMayNotBeChangedAlert(parent.target);
     }
@@ -345,6 +349,133 @@ class ServerModel with ChangeNotifier {
         showInputWarnAlert(parent.target!);
       }
     }
+  }
+
+  bool get attendedControlPending => _attendedControlPending;
+
+  bool hasAttendedControl(Client client) => _attendedControlId == client.id;
+
+  bool canRequestAttendedControl(Client client) =>
+      isAndroid &&
+      _isStart &&
+      _mediaOk &&
+      _attendedCapture &&
+      _clients.any((current) =>
+          current.id == client.id &&
+          current.authorized &&
+          !current.disconnected &&
+          current.type_() == ClientType.remote);
+
+  Future<void> setAttendedControl(Client client, bool enabled) async {
+    if (!isAndroid || _attendedControlPending) return;
+    final ffi = parent.target;
+    if (ffi == null) return;
+    if (enabled) {
+      if (_attendedControlId != null || !canRequestAttendedControl(client)) {
+        return;
+      }
+      if (!_inputOk) {
+        showInputWarnAlert(ffi);
+        return;
+      }
+    } else if (!hasAttendedControl(client)) {
+      return;
+    }
+
+    final confirmation = Completer<bool>();
+    if (enabled) _attendedControlGrant = (id: client.id, confirmed: confirmation);
+    _attendedControlPending = true;
+    notifyListeners();
+    try {
+      final accepted = await ffi.invokeMethod('attendedControlRequested', {
+        'id': client.id,
+        'enabled': enabled,
+      });
+      if (!enabled) {
+        onAttendedControlRevoked(client.id);
+        await bind.cmSwitchPermission(
+            connId: client.id, name: 'keyboard', enabled: false);
+        return;
+      }
+
+      if (!accepted ||
+          confirmation.isCompleted ||
+          !canRequestAttendedControl(client)) {
+        if (accepted) await _turnOffAttendedControl(client.id);
+        if (!accepted) showToast(translate('Remote control could not start'));
+        return;
+      }
+
+      await bind.cmSwitchPermission(
+          connId: client.id, name: 'keyboard', enabled: true);
+      final granted = await confirmation.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          if (!confirmation.isCompleted) confirmation.complete(false);
+          return false;
+        },
+      );
+      if (!granted) {
+        await _turnOffAttendedControl(client.id);
+        await bind.cmSwitchPermission(
+            connId: client.id, name: 'keyboard', enabled: false);
+        if (canRequestAttendedControl(client)) {
+          showToast(translate('Remote control could not start'));
+        }
+      }
+    } catch (error) {
+      debugPrint('Failed to change attended control: $error');
+      onAttendedControlRevoked(client.id);
+      unawaited(_turnOffAttendedControl(client.id));
+      unawaited(bind.cmCloseConnection(connId: client.id));
+    } finally {
+      _attendedControlGrant = null;
+      _attendedControlPending = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _turnOffAttendedControl(int id) async {
+    try {
+      await parent.target?.invokeMethod('attendedControlRequested', {
+        'id': id,
+        'enabled': false,
+      });
+    } catch (error) {
+      debugPrint('Failed to turn off attended control: $error');
+    }
+  }
+
+  void onAttendedControlChanged(int id, bool enabled) {
+    if (!isAndroid) return;
+    if (!enabled) {
+      onAttendedControlRevoked(id);
+      return;
+    }
+    final grant = _attendedControlGrant;
+    if (grant == null || grant.id != id || grant.confirmed.isCompleted) return;
+    _attendedControlId = id;
+    grant.confirmed.complete(true);
+  }
+
+  void onAttendedControlRevoked(int id) {
+    if (!isAndroid) return;
+    final grant = _attendedControlGrant;
+    if (grant != null && grant.id == id && !grant.confirmed.isCompleted) {
+      grant.confirmed.complete(false);
+    }
+    if (_attendedControlId != id) return;
+    _attendedControlId = null;
+    notifyListeners();
+  }
+
+  void disconnectAttendedSession(Client client) {
+    if (hasAttendedControl(client) || _attendedControlGrant?.id == client.id) {
+      unawaited(_turnOffAttendedControl(client.id));
+      onAttendedControlRevoked(client.id);
+    }
+    bind.cmCloseConnection(connId: client.id);
+    parent.target?.invokeMethod('cancel_notification', client.id);
   }
 
   Future<bool> checkRequestNotificationPermission() async {
@@ -404,12 +535,15 @@ class ServerModel with ChangeNotifier {
       if (isAndroid) {
         try {
           await AndroidDocuments.requireLogFolder();
-          await showAndroidFileTransferSetup(gFFI);
         } catch (_) {
           debugPrint('Folder setup failed; continuing service startup');
         }
       }
-      await checkRequestNotificationPermission();
+      final notificationAllowed = await checkRequestNotificationPermission();
+      if (isAndroid && !notificationAllowed) {
+        showToast(translate('Allow notifications to start screen sharing.'));
+        return;
+      }
       if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
         await checkFloatingWindowPermission();
       }
@@ -423,7 +557,9 @@ class ServerModel with ChangeNotifier {
             const SizedBox(width: 10),
             Text(translate("Warning")),
           ]),
-          content: Text(translate("android_service_will_start_tip")),
+          content: Text(translate(isAndroid
+              ? 'Allow Android screen capture so you can receive a screen sharing request.'
+              : "android_service_will_start_tip")),
           actions: [
             dialogButton("Cancel", onPressed: close, isOutline: true),
             dialogButton("OK", onPressed: submit),
@@ -440,8 +576,10 @@ class ServerModel with ChangeNotifier {
 
   /// Start the screen sharing service.
   Future<void> startService() async {
-    _isStart = true;
-    notifyListeners();
+    if (!isAndroid) {
+      _isStart = true;
+      notifyListeners();
+    }
     parent.target?.ffiModel.updateEventListener(parent.target!.sessionId, "");
     await parent.target?.invokeMethod("init_service");
     // ugly is here, because for desktop, below is useless
@@ -455,6 +593,7 @@ class ServerModel with ChangeNotifier {
   /// Stop the screen sharing service.
   Future<void> stopService() async {
     _isStart = false;
+    _attendedCapture = false;
     closeAll();
     await parent.target?.invokeMethod("stop_service");
     await bind.mainStopService();
@@ -476,17 +615,24 @@ class ServerModel with ChangeNotifier {
     switch (name) {
       case "media":
         _mediaOk = value;
-        if (value && !_isStart) {
+        if (isAndroid) {
+          _isStart = value;
+          if (!value) _attendedCapture = false;
+        } else if (value && !_isStart) {
           startService();
         }
         break;
       case "input":
-        if (_inputOk != value) {
+        if (!isAndroid && _inputOk != value) {
           bind.mainSetOption(
               key: kOptionEnableKeyboard,
               value: value ? defaultOptionYes : 'N');
         }
         _inputOk = value;
+        break;
+      case "attended_capture":
+        if (!isAndroid || _attendedCapture == value) return;
+        _attendedCapture = value;
         break;
       default:
         return;
@@ -518,6 +664,11 @@ class ServerModel with ChangeNotifier {
       } catch (e) {
         debugPrint("Failed to decode clientJson '$clientJson', error $e");
       }
+    }
+    final attendedControlId = _attendedControlId ?? _attendedControlGrant?.id;
+    if (attendedControlId != null &&
+        !_clients.any((c) => c.id == attendedControlId && !c.disconnected)) {
+      onAttendedControlRevoked(attendedControlId);
     }
     if (desktopType == DesktopType.cm) {
       if (_clients.isEmpty) {
@@ -609,8 +760,10 @@ class ServerModel with ChangeNotifier {
               : client.isTerminal
                   ? "Terminal"
                   : "Share screen",
-      'Do you accept?',
-      'android_new_connection_tip',
+      isAndroid ? '' : 'Do you accept?',
+      isAndroid
+          ? 'Allow this person to view your screen?'
+          : 'android_new_connection_tip',
       () => sendLoginResponse(client, false),
       () => sendLoginResponse(client, true),
     );
@@ -656,7 +809,7 @@ class ServerModel with ChangeNotifier {
           mainAxisAlignment: MainAxisAlignment.center,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(translate(contentTitle)),
+            if (contentTitle.isNotEmpty) Text(translate(contentTitle)),
             ClientInfo(client),
             Text(
               translate(content),
@@ -667,7 +820,9 @@ class ServerModel with ChangeNotifier {
         actions: [
           dialogButton("Dismiss", onPressed: cancel, isOutline: true),
           if (approveMode != 'password')
-            dialogButton("Accept", onPressed: submit),
+            dialogButton(
+                isAndroid && title == "Share screen" ? "Share screen" : "Accept",
+                onPressed: submit),
         ],
         onSubmit: submit,
         onCancel: cancel,
@@ -678,6 +833,7 @@ class ServerModel with ChangeNotifier {
   scrollToBottom() {
     if (isDesktop) return;
     Future.delayed(Duration(milliseconds: 200), () {
+      if (!controller.hasClients) return;
       controller.animateTo(controller.position.maxScrollExtent,
           duration: Duration(milliseconds: 200),
           curve: Curves.fastLinearToSlowEaseIn);
@@ -685,6 +841,11 @@ class ServerModel with ChangeNotifier {
   }
 
   void sendLoginResponse(Client client, bool res) async {
+    if (isAndroid) {
+      // Keep the Android card in sync with server authorization and removal.
+      bind.cmLoginRes(connId: client.id, res: res);
+      return;
+    }
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
       if (!client.isFileTransfer && !client.isTerminal) {
@@ -707,6 +868,7 @@ class ServerModel with ChangeNotifier {
     try {
       final id = int.parse(evt['id'] as String);
       final close = (evt['close'] as String) == 'true';
+      onAttendedControlRevoked(id);
       if (_clients.any((c) => c.id == id)) {
         final index = _clients.indexWhere((client) => client.id == id);
         if (index >= 0) {
@@ -734,6 +896,11 @@ class ServerModel with ChangeNotifier {
   /// peers to go. The sessions end either way; only the close reason differs, and with it
   /// whether the peer is allowed to reconnect. See `ipc::Data::CmWindowClosed`.
   Future<void> closeAll({bool byOperator = true}) async {
+    final attendedControlId = _attendedControlId ?? _attendedControlGrant?.id;
+    if (attendedControlId != null) {
+      unawaited(_turnOffAttendedControl(attendedControlId));
+      onAttendedControlRevoked(attendedControlId);
+    }
     await Future.wait(_clients.map((client) => byOperator
         ? bind.cmCloseConnection(connId: client.id)
         : bind.cmCloseConnectionWindow(connId: client.id)));
@@ -919,6 +1086,11 @@ showInputWarnAlert(FFI ffi) {
           Text(translate("android_input_permission_tip1")),
           const SizedBox(height: 10),
           Text(translate("android_input_permission_tip2")),
+          if (isAndroid) ...[
+            const SizedBox(height: 10),
+            Text(translate(
+                'After setup, return here to allow remote control for this session.')),
+          ],
         ],
       ),
       actions: [

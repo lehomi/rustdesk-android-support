@@ -11,17 +11,23 @@ import ffi.FFI
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.accessibilityservice.GestureDescription
 import android.app.*
 import android.app.PendingIntent.FLAG_IMMUTABLE
 import android.app.PendingIntent.FLAG_UPDATE_CURRENT
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.content.res.Configuration.ORIENTATION_LANDSCAPE
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Path
+import android.graphics.Rect
 import android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
 import android.hardware.display.VirtualDisplay
 import android.media.*
@@ -33,10 +39,12 @@ import android.util.Log
 import android.view.Surface
 import android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import java.util.concurrent.Executors
@@ -51,6 +59,7 @@ const val DEFAULT_NOTIFY_TITLE = "RustDesk"
 const val DEFAULT_NOTIFY_TEXT = "Service is running"
 const val DEFAULT_NOTIFY_ID = 1
 const val NOTIFY_ID_OFFSET = 100
+private const val STOP_ATTENDED_SHARING = "stop_attended_sharing"
 
 const val MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_VP9
 
@@ -63,40 +72,147 @@ const val VIDEO_KEY_FRAME_RATE = 30
 
 class MainService : Service() {
 
-    @Keep
-    @RequiresApi(Build.VERSION_CODES.N)
-    fun rustPointerInput(kind: Int, mask: Int, x: Int, y: Int) {
-        // turn on screen with LEFT_DOWN when screen off
-        if (!powerManager.isInteractive && (kind == 0 || mask == LEFT_DOWN)) {
-            if (wakeLock.isHeld) {
-                Log.d(logTag, "Turn on Screen, WakeLock release")
-                wakeLock.release()
-            }
-            Log.d(logTag,"Turn on Screen")
-            wakeLock.acquire(5000)
-        } else {
-            when (kind) {
-                0 -> { // touch
-                    InputService.ctx?.onTouchInput(mask, x, y)
-                }
-                1 -> { // mouse
-                    InputService.ctx?.onMouseInput(mask, x, y)
-                }
-                else -> {
-                }
-            }
+    private val attendedInput = AttendedInput()
+    private val attendedHandler = Handler(Looper.getMainLooper())
+    private val keyguard by lazy { getSystemService(KEYGUARD_SERVICE) as KeyguardManager }
+    private val attendedPackages by lazy {
+        packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
+            .metaData?.getString("rustdesk.attended.controlPackages").orEmpty()
+            .split(',').filter { it.isNotEmpty() }.toSet()
+    }
+    @Volatile private var attendedTeardownPending = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) endAttendedSharing()
         }
     }
 
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
-    fun rustKeyEventInput(input: ByteArray) {
-        InputService.ctx?.onKeyEvent(input)
+    fun rustPointerInput(kind: Int, mask: Int, x: Int, y: Int, connId: Int) {
+        val gesture = attendedInput.collect(connId, kind, mask, x, y) ?: return
+        attendedHandler.post {
+            attendedInput.dispatch(gesture, ::dispatchAttendedGesture)
+        }
+    }
+
+    @Keep
+    fun rustKeyEventInput(@Suppress("UNUSED_PARAMETER") input: ByteArray) = Unit
+
+    fun attendedControlRequested(id: Int, enabled: Boolean): Boolean {
+        if (enabled && (!isStart || !InputService.isOpen || attendedPackages.isEmpty() || !attendedScreenAvailable())) {
+            return false
+        }
+        return attendedInput.setLocalConsent(id, enabled)
+    }
+
+    private fun publishAttendedCapture() {
+        attendedHandler.post {
+            MainActivity.flutterMethodChannel?.invokeMethod(
+                "on_state_changed", mapOf("name" to "attended_capture", "value" to isStart.toString())
+            )
+        }
+    }
+
+    private fun attendedScreenAvailable(): Boolean {
+        if (!powerManager.isInteractive || keyguard.isKeyguardLocked) return false
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return false
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                notificationManager.getNotificationChannel(notificationChannel)?.importance?.let {
+                    it != NotificationManager.IMPORTANCE_NONE
+                } == true
+    }
+
+    private fun notifyAttendedControlRevoked(id: Int?) {
+        if (id == null) return
+        FFI.revokeAttendedControl(id)
+        attendedHandler.post {
+            MainActivity.flutterMethodChannel?.invokeMethod("attendedControlRevoked", mapOf("id" to id))
+        }
+    }
+
+    @Synchronized
+    private fun endAttendedSharing(id: Int? = null, notifyPeer: Boolean = true) {
+        val current = attendedInput.sessionId()
+        if (id != null && current != id) return
+        attendedTeardownPending = true
+        val closed = attendedInput.close(current)
+        if (notifyPeer && closed != null) FFI.closeAttendedConnection(closed)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            finishAttendedSharing()
+        } else {
+            attendedHandler.post { finishAttendedSharing() }
+        }
+    }
+
+    @Synchronized
+    private fun openAttendedSharing(id: Int) {
+        if (isReady && !attendedTeardownPending && attendedScreenAvailable()) {
+            attendedInput.open(id)
+        }
+    }
+
+    @Synchronized
+    private fun finishAttendedSharing() {
+        stopCapture()
+        virtualDisplay?.release()
+        virtualDisplay = null
+        releaseMediaProjection()
+        _isReady = false
+        setMediaProjectionForegroundService(false)
+        checkMediaPermission()
+        attendedTeardownPending = false
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    private fun dispatchAttendedGesture(gesture: AttendedInput.Gesture) {
+        if (!isStart || !attendedScreenAvailable()) return
+        val service = InputService.ctx ?: return
+        val windows = service.windows.orEmpty()
+        val active = windows.firstOrNull { it.isActive } ?: return
+        if (active.type != AccessibilityWindowInfo.TYPE_APPLICATION) return
+        val root = active.root ?: return
+        if (root.isPassword ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && root.isAccessibilityDataSensitive)
+        ) return
+        val target = root.packageName?.toString() ?: return
+        if (target == packageName || target !in attendedPackages) return
+        val application = try {
+            packageManager.getApplicationInfo(target, 0)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return
+        }
+        if (application.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0) return
+
+        val scale = SCREEN_INFO.scale
+        val startX = gesture.start.x * scale
+        val startY = gesture.start.y * scale
+        val endX = gesture.end.x * scale
+        val endY = gesture.end.y * scale
+        val bounds = Rect()
+        active.getBoundsInScreen(bounds)
+        if (!bounds.contains(startX, startY) || !bounds.contains(endX, endY)) return
+        val swept = Rect(min(startX, endX), min(startY, endY), max(startX, endX) + 1, max(startY, endY) + 1)
+        if (windows.any { window ->
+                if (window.id == active.id || window.layer <= active.layer) return@any false
+                val overlay = Rect()
+                window.getBoundsInScreen(overlay)
+                Rect.intersects(swept, overlay)
+            }) return
+        val path = Path().apply {
+            moveTo(startX.toFloat(), startY.toFloat())
+            if (startX != endX || startY != endY) lineTo(endX.toFloat(), endY.toFloat())
+        }
+        val duration = if (startX == endX && startY == endY) 50L else 250L
+        val stroke = GestureDescription.StrokeDescription(path, 0, duration)
+        service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     @Keep
     fun rustGetByName(name: String): String {
         return when (name) {
+            "attended_session" -> attendedInput.sessionId()?.toString().orEmpty()
+            "attended_control" -> attendedInput.enabledId()?.toString().orEmpty()
             "screen_size" -> {
                 JSONObject().apply {
                     put("width",SCREEN_INFO.width)
@@ -114,6 +230,24 @@ class MainService : Service() {
     @Keep
     fun rustSetByName(name: String, arg1: String, arg2: String) {
         when (name) {
+            "attended_session" -> {
+                val id = arg1.toIntOrNull() ?: return
+                when (arg2) {
+                    "open" -> openAttendedSharing(id)
+                    "close" -> endAttendedSharing(id, notifyPeer = false)
+                }
+            }
+            "attended_control" -> {
+                val id = arg1.toIntOrNull() ?: return
+                attendedInput.setPeerPermission(id, arg2 == "true")
+                val enabled = attendedInput.enabledId() == id
+                attendedHandler.post {
+                    MainActivity.flutterMethodChannel?.invokeMethod(
+                        "attendedControlChanged",
+                        mapOf("id" to id, "enabled" to (enabled && attendedInput.enabledId() == id))
+                    )
+                }
+            }
             "add_connection" -> {
                 try {
                     val jsonObject = JSONObject(arg1)
@@ -128,8 +262,10 @@ class MainService : Service() {
                         translate("Share screen")
                     }
                     if (authorized) {
-                        if (!isFileTransfer && !isStart) {
-                            startCapture()
+                        if (isFileTransfer || attendedInput.sessionId() != id) return
+                        if (!startCapture()) {
+                            attendedHandler.post { endAttendedSharing(id) }
+                            return
                         }
                         onClientAuthorizedNotification(id, type, username, peerId)
                     } else {
@@ -187,11 +323,21 @@ class MainService : Service() {
     private var serviceHandler: Handler? = null
 
     private val powerManager: PowerManager by lazy { applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager }
-    private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
 
     companion object {
-        private var _isReady = false // media permission ready status
-        private var _isStart = false // screen capture start status
+        @Volatile private var attendedService: MainService? = null
+
+        fun revokeLocalAttendedControl() {
+            val service = attendedService ?: return
+            service.notifyAttendedControlRevoked(service.attendedInput.revoke())
+        }
+
+        fun onAttendedWindowsChanged() {
+            attendedService?.attendedInput?.invalidateGesture()
+        }
+
+        @Volatile private var _isReady = false // media permission ready status
+        @Volatile private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
         val isReady: Boolean
             get() = _isReady
@@ -210,16 +356,6 @@ class MainService : Service() {
     // video
     private var mediaProjection: MediaProjection? = null
     private var mediaProjectionCallback: MediaProjection.Callback? = null
-    private var captureRestartPending = false
-    private var captureRestartInVoiceCall = false
-    private val mediaProjectionResultReceiver =
-        object : ResultReceiver(Handler(Looper.getMainLooper())) {
-            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                if (resultCode == RES_FAILED) {
-                    cancelMediaProjectionRecovery()
-                }
-            }
-        }
     private var mediaProjectionForegroundService = false
     private var microphoneForegroundService = false
     private var surface: Surface? = null
@@ -238,6 +374,14 @@ class MainService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        attendedService = this
+        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOffReceiver, screenOffFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(screenOffReceiver, screenOffFilter)
+        }
         Log.d(logTag,"MainService onCreate, sdk int:${Build.VERSION.SDK_INT} reuseVirtualDisplay:$reuseVirtualDisplay")
         FFI.init(this)
         HandlerThread("Service", Process.THREAD_PRIORITY_BACKGROUND).apply {
@@ -260,6 +404,9 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(screenOffReceiver)
+        if (attendedService === this) attendedService = null
+        endAttendedSharing()
         checkMediaPermission()
         stopService(Intent(this, FloatingWindowService::class.java))
         super.onDestroy()
@@ -271,6 +418,7 @@ class MainService : Service() {
     // running so the device stays reachable.
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.d(logTag, "onTaskRemoved, closing outgoing sessions")
+        endAttendedSharing()
         FFI.closeAllSessions()
         super.onTaskRemoved(rootIntent)
     }
@@ -347,9 +495,11 @@ class MainService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
-        if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
+        if (intent?.action == STOP_ATTENDED_SHARING) {
+            endAttendedSharing()
+        } else if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
             if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
-                FFI.startService()
+                return START_NOT_STICKY
             }
             Log.d(logTag, "service starting: ${startId}:${Thread.currentThread()}")
             val mediaProjectionManager =
@@ -357,9 +507,6 @@ class MainService : Service() {
 
             intent.getParcelableExtra<Intent>(EXT_MEDIA_PROJECTION_RES_INTENT)?.let {
                 replaceMediaProjection(mediaProjectionManager, it)
-            } ?: let {
-                Log.d(logTag, "getParcelableExtra intent null, invoke requestMediaProjection")
-                requestMediaProjection()
             }
         }
         return START_NOT_STICKY // don't use sticky (auto restart), the new service (from auto restart) will lose control
@@ -367,24 +514,8 @@ class MainService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        notifyAttendedControlRevoked(attendedInput.updateGeometry(null))
         updateScreenInfo(newConfig.orientation)
-    }
-
-    private fun requestMediaProjection(recovery: Boolean = false) {
-        val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
-            action = ACT_REQUEST_MEDIA_PROJECTION
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            if (recovery) {
-                putExtra(EXT_MEDIA_PROJECTION_RESULT_RECEIVER, mediaProjectionResultReceiver)
-            }
-        }
-        startActivity(intent)
-    }
-
-    @Synchronized
-    private fun cancelMediaProjectionRecovery() {
-        captureRestartPending = false
-        captureRestartInVoiceCall = false
     }
 
     @SuppressLint("WrongConstant")
@@ -436,15 +567,7 @@ class MainService : Service() {
         if (mediaProjection !== stoppedProjection) {
             return
         }
-        Log.d(logTag, "MediaProjection stopped")
-        setMediaProjectionForegroundService(false)
-        stopCapture()
-        virtualDisplay?.release()
-        virtualDisplay = null
-        mediaProjection = null
-        mediaProjectionCallback = null
-        _isReady = false
-        checkMediaPermission()
+        endAttendedSharing()
     }
 
     @Synchronized
@@ -452,17 +575,10 @@ class MainService : Service() {
         mediaProjectionManager: MediaProjectionManager,
         resultIntent: Intent,
     ) {
-        val wasCapturing = isStart
-        val restartCapture = wasCapturing || captureRestartPending
-        val restartInVoiceCall = if (wasCapturing) {
-            audioRecordHandle.isVoiceCallActive()
-        } else {
-            captureRestartInVoiceCall
-        }
+        if (attendedInput.sessionId() != null || attendedTeardownPending || !attendedScreenAvailable()) return
         val hadProjection = mediaProjection != null
         if (!setMediaProjectionForegroundService(true)) {
             if (!hadProjection) {
-                cancelMediaProjectionRecovery()
                 _isReady = false
                 checkMediaPermission()
             }
@@ -472,17 +588,12 @@ class MainService : Service() {
             mediaProjectionManager.getMediaProjection(Activity.RESULT_OK, resultIntent)
         if (projection == null) {
             if (!hadProjection) {
-                cancelMediaProjectionRecovery()
                 _isReady = false
                 setMediaProjectionForegroundService(false)
                 checkMediaPermission()
             }
             return
         }
-        if (wasCapturing) {
-            stopCapture()
-        }
-        captureRestartPending = restartCapture
         virtualDisplay?.release()
         virtualDisplay = null
         releaseMediaProjection()
@@ -490,16 +601,29 @@ class MainService : Service() {
             override fun onStop() {
                 handleMediaProjectionStopped(projection)
             }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                if (mediaProjection !== projection || !isStart) return
+                val metrics = (getSystemService(WINDOW_SERVICE) as WindowManager).maximumWindowMetrics
+                val size = if (metrics.bounds.width() == width && metrics.bounds.height() == height) {
+                    SCREEN_INFO.width to SCREEN_INFO.height
+                } else {
+                    null
+                }
+                notifyAttendedControlRevoked(attendedInput.updateGeometry(size))
+            }
+
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                if (mediaProjection === projection && !isVisible) {
+                    notifyAttendedControlRevoked(attendedInput.updateGeometry(null))
+                }
+            }
         }
         projection.registerCallback(callback, Handler(Looper.getMainLooper()))
         mediaProjection = projection
         mediaProjectionCallback = callback
         _isReady = true
         checkMediaPermission()
-        if (restartCapture) {
-            captureRestartPending = false
-            startCapture(restartInVoiceCall)
-        }
     }
 
     private fun showVoiceCallError(message: String) {
@@ -532,9 +656,6 @@ class MainService : Service() {
 
     @Synchronized
     private fun switchToVoiceCall(): Boolean {
-        if (captureRestartPending) {
-            captureRestartInVoiceCall = true
-        }
         return startMicrophoneCapture {
             audioRecordHandle.switchToVoiceCall(mediaProjection)
         }
@@ -542,7 +663,6 @@ class MainService : Service() {
 
     @Synchronized
     private fun switchOutVoiceCall(): Boolean {
-        captureRestartInVoiceCall = false
         val switched = audioRecordHandle.switchOutVoiceCall(mediaProjection)
         val foregroundServiceUpdated = setMicrophoneForegroundService(false)
         return switched && foregroundServiceUpdated
@@ -550,9 +670,6 @@ class MainService : Service() {
 
     @Synchronized
     fun onVoiceCallStarted(): Boolean {
-        if (captureRestartPending) {
-            captureRestartInVoiceCall = true
-        }
         return startMicrophoneCapture {
             audioRecordHandle.onVoiceCallStarted(mediaProjection)
         }
@@ -560,18 +677,14 @@ class MainService : Service() {
 
     @Synchronized
     fun onVoiceCallClosed(): Boolean {
-        captureRestartInVoiceCall = false
         return stopMicrophoneCapture {
             audioRecordHandle.onVoiceCallClosed(mediaProjection)
         }
     }
 
-    fun startCapture(): Boolean {
-        return startCapture(false)
-    }
-
     @Synchronized
-    private fun startCapture(inVoiceCall: Boolean): Boolean {
+    fun startCapture(): Boolean {
+        if (attendedInput.sessionId() == null || !attendedScreenAvailable()) return false
         if (isStart) {
             return true
         }
@@ -579,8 +692,6 @@ class MainService : Service() {
             Log.w(logTag, "startCapture fail,mediaProjection is null")
             return false
         }
-        captureRestartInVoiceCall = inVoiceCall
-        
         updateScreenInfo(resources.configuration.orientation)
         Log.d(logTag, "Start Capture")
         surface = createSurface()
@@ -591,26 +702,15 @@ class MainService : Service() {
             startRawVideoRecorder(mediaProjection!!)
         }
         if (!videoStarted) {
-            if (!captureRestartPending) {
-                captureRestartInVoiceCall = false
-            }
             releaseFailedVideoCapture()
             return false
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val audioStarted = if (inVoiceCall) {
-                switchToVoiceCall()
-            } else {
-                audioRecordHandle.createAudioRecorder(false, mediaProjection) &&
-                        audioRecordHandle.startAudioRecorder()
-            }
-            Log.d(logTag, if (audioStarted) "audio recorder start" else "audio recorder start failed")
-        }
-        captureRestartInVoiceCall = false
         checkMediaPermission()
         _isStart = true
         FFI.setFrameRawEnable("video",true)
+        createForegroundNotification()
+        publishAttendedCapture()
         MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)
         return true
     }
@@ -630,11 +730,11 @@ class MainService : Service() {
 
     @Synchronized
     fun stopCapture() {
+        notifyAttendedControlRevoked(attendedInput.updateGeometry(null))
         Log.d(logTag, "Stop Capture")
-        captureRestartPending = false
-        captureRestartInVoiceCall = false
         FFI.setFrameRawEnable("video",false)
         _isStart = false
+        publishAttendedCapture()
         MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)
         // release video
         if (reuseVirtualDisplay) {
@@ -675,7 +775,7 @@ class MainService : Service() {
         _isReady = false
         _isAudioStart = false
 
-        stopCapture()
+        endAttendedSharing()
 
         if (reuseVirtualDisplay) {
             virtualDisplay?.release()
@@ -692,6 +792,7 @@ class MainService : Service() {
     }
 
     fun checkMediaPermission(): Boolean {
+        publishAttendedCapture()
         Handler(Looper.getMainLooper()).post {
             MainActivity.flutterMethodChannel?.invokeMethod(
                 "on_state_changed",
@@ -760,14 +861,8 @@ class MainService : Service() {
     }
 
     private fun handleVirtualDisplayFailure(): Boolean {
-        captureRestartPending = true
-        virtualDisplay?.release()
-        virtualDisplay = null
-        releaseMediaProjection()
-        setMediaProjectionForegroundService(false)
-        _isReady = false
-        checkMediaPermission()
-        requestMediaProjection(true)
+        val id = attendedInput.sessionId()
+        if (id != null) attendedHandler.post { endAttendedSharing(id) }
         return false
     }
 
@@ -848,16 +943,21 @@ class MainService : Service() {
         } else {
             PendingIntent.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT)
         }
-        val notification = notificationBuilder
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, MainService::class.java).setAction(STOP_ATTENDED_SHARING),
+            FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, notificationChannel)
             .setOngoing(true)
             .setSmallIcon(R.mipmap.ic_stat_logo)
             .setDefaults(Notification.DEFAULT_ALL)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentTitle(DEFAULT_NOTIFY_TITLE)
-            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
+            .setContentText(if (isStart) getString(R.string.attended_sharing_screen) else translate(DEFAULT_NOTIFY_TEXT))
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
+            .addAction(R.mipmap.ic_stat_logo, getString(R.string.attended_stop_sharing), stopIntent)
             .setColor(ContextCompat.getColor(this, R.color.primary))
             .setWhen(System.currentTimeMillis())
             .build()

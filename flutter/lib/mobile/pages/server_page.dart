@@ -13,7 +13,6 @@ import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
-import '../../utils/android_documents.dart';
 import 'home_page.dart';
 
 class ServerPage extends StatefulWidget implements PageShape {
@@ -24,7 +23,8 @@ class ServerPage extends StatefulWidget implements PageShape {
   final icon = const Icon(Icons.mobile_screen_share);
 
   @override
-  final appBarActions = (!bind.isDisableSettings() &&
+  final appBarActions = (!isAndroid &&
+          !bind.isDisableSettings() &&
           bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
       ? [_DropDownAction()]
       : [];
@@ -189,7 +189,11 @@ class _ServerPageState extends State<ServerPage> {
     _updateTimer = periodic_immediate(const Duration(seconds: 3), () async {
       await gFFI.serverModel.fetchID();
     });
-    gFFI.serverModel.checkAndroidPermission();
+    if (isAndroid) {
+      gFFI.serverModel.updateClientState();
+    } else {
+      gFFI.serverModel.checkAndroidPermission();
+    }
   }
 
   @override
@@ -210,12 +214,13 @@ class _ServerPageState extends State<ServerPage> {
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.start,
                       children: [
-                        buildPresetPasswordWarningMobile(),
+                        if (!isAndroid) buildPresetPasswordWarningMobile(),
                         gFFI.serverModel.isStart
                             ? ServerInfo()
                             : ServiceNotRunningNotification(),
                         const ConnectionManager(),
-                        const PermissionChecker(),
+                        if (!isAndroid || serverModel.isStart)
+                          const PermissionChecker(),
                         SizedBox.fromSize(size: const Size(0, 15.0)),
                       ],
                     ),
@@ -242,7 +247,9 @@ class ServiceNotRunningNotification extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(translate("android_start_service_tip"),
+            Text(translate(isAndroid
+                        ? 'Start the service to receive a screen sharing request. You approve each request on this device.'
+                        : "android_start_service_tip"),
                     style:
                         const TextStyle(fontSize: 12, color: MyTheme.darkGray))
                 .marginOnly(bottom: 8),
@@ -530,36 +537,37 @@ class ServerInfo extends StatelessWidget {
                     copyToClipboard(model.serverId.value.text.trim());
                   })
             ]).marginOnly(left: 39, bottom: 10),
-            // Password
-            Row(children: [
-              const Icon(Icons.lock_outline, color: Colors.grey, size: iconSize)
-                  .marginOnly(right: iconMarginRight),
-              Text(
-                translate('One-time Password'),
-                style: textStyleHeading,
-              )
-            ]),
-            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-              Text(
-                !showOneTime ? '-' : model.serverPasswd.value.text,
-                style: textStyleValue,
-              ),
-              !showOneTime
-                  ? SizedBox.shrink()
-                  : Row(children: [
-                      IconButton(
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.refresh),
-                          onPressed: () => bind.mainUpdateTemporaryPassword()),
-                      IconButton(
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(Icons.copy_outlined),
-                          onPressed: () {
-                            copyToClipboard(
-                                model.serverPasswd.value.text.trim());
-                          })
-                    ])
-            ]).marginOnly(left: 40, bottom: 15),
+            if (!isAndroid) ...[
+              Row(children: [
+                const Icon(Icons.lock_outline, color: Colors.grey, size: iconSize)
+                    .marginOnly(right: iconMarginRight),
+                Text(
+                  translate('One-time Password'),
+                  style: textStyleHeading,
+                )
+              ]),
+              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                Text(
+                  !showOneTime ? '-' : model.serverPasswd.value.text,
+                  style: textStyleValue,
+                ),
+                !showOneTime
+                    ? SizedBox.shrink()
+                    : Row(children: [
+                        IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.refresh),
+                            onPressed: () => bind.mainUpdateTemporaryPassword()),
+                        IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(Icons.copy_outlined),
+                            onPressed: () {
+                              copyToClipboard(
+                                  model.serverPasswd.value.text.trim());
+                            })
+                      ])
+              ]).marginOnly(left: 40, bottom: 15),
+            ],
             ConnectionStateNotification()
           ],
         ));
@@ -574,62 +582,14 @@ class PermissionChecker extends StatefulWidget {
 }
 
 class _PermissionCheckerState extends State<PermissionChecker> {
-  static const _folderOptionIndent = 16.0;
-
-  Future<void> _selectFolder() async {
-    try {
-      final workspace = await gFFI.dialogManager.show<bool>(
-          (_, close, __) => CustomAlertDialog(
-                title: Text(translate('Change Path')),
-                content: Column(mainAxisSize: MainAxisSize.min, children: [
-                  ListTile(
-                    title: Text(translate('RustDesk storage')),
-                    onTap: () => close(true),
-                  ),
-                  ListTile(
-                    title: Text('${translate('Other folders')}…'),
-                    onTap: () => close(false),
-                  ),
-                ]),
-              ),
-          backDismiss: true,
-          clickMaskDismiss: true);
-      if (workspace == null) return;
-      if (workspace) {
-        showToast(await AndroidDocuments.workspace(share: true));
-        await bind.setLocalFlutterOption(
-            k: 'android-file-transfer-folder-setup', v: 'Y');
-        return;
-      }
-      final selected = await AndroidDocuments.selectFolder(share: true);
-      if (selected != null) {
-        await bind.setLocalFlutterOption(
-            k: 'android-file-transfer-folder-setup', v: 'Y');
-        showToast(AndroidDocuments.displayPath(selected['path'] as String));
-      }
-    } catch (error) {
-      showToast(error.toString());
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
     final hasAudioPermission = androidVersion >= 30;
-    final hideStopService = isAndroid &&
-        bind.mainGetBuildinOption(key: kOptionHideStopService) == 'Y';
-    final allowPermChangeInAcceptWindow = option2bool(
-        kOptionEnablePermChangeInAcceptWindow,
-        bind.mainGetBuildinOption(
-          key: kOptionEnablePermChangeInAcceptWindow,
-        ));
-    final permissionChangeLocked = isAndroid &&
-        serverModel.clients.any((c) => !c.disconnected) &&
-        !allowPermChangeInAcceptWindow;
     return PaddingCard(
-        title: translate("Permissions"),
+        title: isAndroid ? null : translate("Permissions"),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          serverModel.mediaOk && !hideStopService
+          serverModel.mediaOk
               ? ElevatedButton.icon(
                       style: ButtonStyle(
                           backgroundColor:
@@ -639,7 +599,7 @@ class _PermissionCheckerState extends State<PermissionChecker> {
                       label: Text(translate("Stop service")))
                   .marginOnly(bottom: 8)
               : SizedBox.shrink(),
-          if (!hideStopService || !serverModel.mediaOk)
+          if (!isAndroid) ...[
             PermissionRow(
                 translate("Screen Capture"),
                 serverModel.mediaOk,
@@ -648,48 +608,33 @@ class _PermissionCheckerState extends State<PermissionChecker> {
                         bind.mainGetLocalOption(key: "show-scam-warning") != "N"
                     ? () => showScamWarning(context, serverModel)
                     : serverModel.toggleService),
-          PermissionRow(
-            translate("Input Control"),
-            serverModel.inputOk,
-            serverModel.toggleInput,
-          ),
-          PermissionRow(
-            translate("Transfer file"),
-            serverModel.fileOk,
-            serverModel.toggleFile,
-            enabled: !permissionChangeLocked,
-          ),
-          if (isAndroid &&
-              !bind.isDisableSettings() &&
-              !bind.isOutgoingOnly() &&
-              bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
-            ListTile(
-              dense: true,
-              contentPadding:
-                  const EdgeInsetsDirectional.only(start: _folderOptionIndent),
-              title: Text(translate('Change Path')),
-              trailing: const Icon(Icons.chevron_right),
-              enabled: !permissionChangeLocked,
-              onTap: _selectFolder,
+            PermissionRow(
+              translate("Input Control"),
+              serverModel.inputOk,
+              serverModel.toggleInput,
             ),
-          hasAudioPermission
-              ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,
-                  serverModel.toggleAudio,
-                  enabled: !permissionChangeLocked)
-              : Row(children: [
-                  Icon(Icons.info_outline).marginOnly(right: 15),
-                  Expanded(
-                      child: Text(
-                    translate("android_version_audio_tip"),
-                    style: const TextStyle(color: MyTheme.darkGray),
-                  ))
-                ]),
-          PermissionRow(
-            translate("Enable clipboard"),
-            serverModel.clipboardOk,
-            serverModel.toggleClipboard,
-            enabled: !permissionChangeLocked,
-          ),
+            PermissionRow(
+              translate("Transfer file"),
+              serverModel.fileOk,
+              serverModel.toggleFile,
+            ),
+            hasAudioPermission
+                ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,
+                    serverModel.toggleAudio)
+                : Row(children: [
+                    Icon(Icons.info_outline).marginOnly(right: 15),
+                    Expanded(
+                        child: Text(
+                      translate("android_version_audio_tip"),
+                      style: const TextStyle(color: MyTheme.darkGray),
+                    ))
+                  ]),
+            PermissionRow(
+              translate("Enable clipboard"),
+              serverModel.clipboardOk,
+              serverModel.toggleClipboard,
+            ),
+          ],
         ]));
   }
 }
@@ -738,51 +683,100 @@ class ConnectionManager extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Expanded(child: ClientInfo(client)),
-                      Expanded(
-                          flex: -1,
-                          child: client.isFileTransfer || !client.authorized
-                              ? const SizedBox.shrink()
-                              : IconButton(
-                                  onPressed: () {
-                                    gFFI.chatModel.changeCurrentKey(
-                                        MessageKey(client.peerId, client.id));
-                                    final bar = navigationBarKey.currentWidget;
-                                    if (bar != null) {
-                                      bar as BottomNavigationBar;
-                                      bar.onTap!(1);
-                                    }
-                                  },
-                                  icon: unreadTopRightBuilder(
-                                      client.unreadChatMessageCount)))
+                      if (!isAndroid)
+                        Expanded(
+                            flex: -1,
+                            child: client.isFileTransfer || !client.authorized
+                                ? const SizedBox.shrink()
+                                : IconButton(
+                                    onPressed: () {
+                                      gFFI.chatModel.changeCurrentKey(
+                                          MessageKey(client.peerId, client.id));
+                                      final bar = navigationBarKey.currentWidget;
+                                      if (bar != null) {
+                                        bar as BottomNavigationBar;
+                                        bar.onTap!(1);
+                                      }
+                                    },
+                                    icon: unreadTopRightBuilder(
+                                        client.unreadChatMessageCount)))
                     ],
                   ),
                   client.authorized
                       ? const SizedBox.shrink()
                       : Text(
-                          translate("android_new_connection_tip"),
+                          translate(isAndroid
+                              ? 'Allow this person to view your screen?'
+                              : "android_new_connection_tip"),
                           style: Theme.of(context).textTheme.bodyMedium,
                         ).marginOnly(bottom: 5),
+                  if (isAndroid &&
+                      client.authorized &&
+                      !client.disconnected &&
+                      client.type_() == ClientType.remote)
+                    _buildAttendedControl(serverModel, client),
                   client.authorized
-                      ? _buildDisconnectButton(client)
+                      ? _buildDisconnectButton(serverModel, client)
                       : _buildNewConnectionHint(serverModel, client),
-                  if (client.incomingVoiceCall && !client.inVoiceCall)
+                  if (!isAndroid &&
+                      client.incomingVoiceCall &&
+                      !client.inVoiceCall)
                     ..._buildNewVoiceCallHint(context, serverModel, client),
                 ])))
             .toList());
   }
 
-  Widget _buildDisconnectButton(Client client) {
+  Widget _buildAttendedControl(ServerModel serverModel, Client client) {
+    final enabled = serverModel.hasAttendedControl(client);
+    final pending = serverModel.attendedControlPending;
+    final ready = serverModel.canRequestAttendedControl(client);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          liveRegion: true,
+          child: Text(translate(pending
+              ? 'Updating remote control…'
+              : enabled
+                  ? 'Remote control is on'
+                  : ready
+                      ? 'View only'
+                      : 'Waiting for screen sharing')),
+        ),
+        if (ready || enabled) ...[
+          Text(translate(
+              'Remote control applies to this session. RustDesk and Android settings stay under your control.')),
+          OutlinedButton(
+            onPressed: pending
+                ? null
+                : () => serverModel.setAttendedControl(client, !enabled),
+            child: Text(translate(enabled
+                ? 'Revoke remote control'
+                : serverModel.inputOk
+                    ? 'Allow remote control'
+                    : 'Set up remote control')),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildDisconnectButton(ServerModel serverModel, Client client) {
     final disconnectButton = ElevatedButton.icon(
       style: ButtonStyle(backgroundColor: MaterialStatePropertyAll(Colors.red)),
       icon: const Icon(Icons.close),
       onPressed: () {
-        bind.cmCloseConnection(connId: client.id);
-        gFFI.invokeMethod("cancel_notification", client.id);
+        if (isAndroid) {
+          serverModel.disconnectAttendedSession(client);
+        } else {
+          bind.cmCloseConnection(connId: client.id);
+          gFFI.invokeMethod("cancel_notification", client.id);
+        }
       },
       label: Text(translate("Disconnect")),
     );
     final buttons = [disconnectButton];
-    if (client.inVoiceCall) {
+    if (!isAndroid && client.inVoiceCall) {
       buttons.insert(
         0,
         ElevatedButton.icon(
@@ -821,7 +815,7 @@ class ConnectionManager extends StatelessWidget {
       if (serverModel.approveMode != 'password')
         ElevatedButton.icon(
             icon: const Icon(Icons.check),
-            label: Text(translate("Accept")),
+            label: Text(translate(isAndroid ? "Share screen" : "Accept")),
             onPressed: () {
               serverModel.sendLoginResponse(client, true);
             }),
@@ -961,6 +955,19 @@ void androidChannelInit() {
             var value = arguments["value"] as String == "true";
             debugPrint("from jvm:on_state_changed,$name:$value");
             gFFI.serverModel.changeStatue(name, value);
+            break;
+          }
+        case "attendedControlRevoked":
+          {
+            final id = arguments["id"] as int;
+            gFFI.serverModel.onAttendedControlRevoked(id);
+            break;
+          }
+        case "attendedControlChanged":
+          {
+            final id = arguments["id"] as int;
+            final enabled = arguments["enabled"] as bool;
+            gFFI.serverModel.onAttendedControlChanged(id, enabled);
             break;
           }
         case "on_android_permission_result":

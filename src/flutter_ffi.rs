@@ -3069,7 +3069,7 @@ pub mod server_side {
     use jni::{
         errors::{Error as JniError, Result as JniResult},
         objects::{JClass, JObject, JString},
-        sys::{jboolean, jstring},
+        sys::{jboolean, jint, jstring},
         JNIEnv,
     };
 
@@ -3134,6 +3134,24 @@ pub mod server_side {
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_refreshScreen(_env: JNIEnv, _class: JClass) {
         crate::server::video_service::refresh()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_closeAttendedConnection(
+        _env: JNIEnv,
+        _class: JClass,
+        id: jint,
+    ) {
+        crate::ui_cm_interface::close(id);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_revokeAttendedControl(
+        _env: JNIEnv,
+        _class: JClass,
+        id: jint,
+    ) {
+        crate::ui_cm_interface::switch_permission(id, "keyboard".to_owned(), false);
     }
 
     /// Close outgoing sessions when the UI goes away but the process may not,

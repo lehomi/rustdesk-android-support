@@ -10,8 +10,6 @@ use crate::clipboard::try_empty_clipboard_files;
 use crate::clipboard::{update_clipboard, ClipboardSide};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use crate::clipboard_file::*;
-#[cfg(target_os = "android")]
-use crate::keyboard::client::map_key_to_control_key;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
@@ -25,8 +23,6 @@ use crate::{
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
 use cidr_utils::cidr::IpCidr;
-#[cfg(target_os = "android")]
-use hbb_common::protobuf::EnumOrUnknown;
 use hbb_common::{
     config::{
         self, decode_permanent_password_h1_from_storage, decode_preset_password_h1_from_storage,
@@ -50,8 +46,12 @@ use base::{
     fs::{self, can_enable_overwrite_detection, JobType},
     message_proto::{option_message::BoolOption, permission_info::Permission},
 };
-#[cfg(any(target_os = "android", target_os = "ios"))]
-use scrap::android::{call_main_service_key_event, call_main_service_pointer_input};
+#[cfg(target_os = "ios")]
+use scrap::android::call_main_service_pointer_input;
+#[cfg(target_os = "android")]
+use scrap::android::{
+    call_main_service_get_by_name, call_main_service_pointer_input, call_main_service_set_by_name,
+};
 use scrap::camera;
 use serde_derive::Serialize;
 use serde_json::{json, value::Value};
@@ -81,6 +81,9 @@ const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
 // throttles enumeration harder; shorter limits collateral on whitelisted neighbours.
 const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
+
+#[cfg(target_os = "android")]
+static ATTENDED_SESSION: Mutex<Option<i32>> = Mutex::new(None);
 
 /// A connection not authorized within this long of starting is closed, however alive it
 /// keeps itself: a wrong password, a pending 2FA, an accept prompt or an admin-terminal
@@ -372,6 +375,10 @@ pub struct Connection {
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
+    #[cfg(target_os = "android")]
+    attended_login_pending: bool,
+    #[cfg(target_os = "android")]
+    attended_session_open: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -433,7 +440,7 @@ pub struct Connection {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -596,6 +603,10 @@ impl Connection {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
+            #[cfg(target_os = "android")]
+            attended_login_pending: false,
+            #[cfg(target_os = "android")]
+            attended_session_open: false,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -642,7 +653,7 @@ impl Connection {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios")))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             pressed_modifiers: Default::default(),
             closed: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -761,11 +772,26 @@ impl Connection {
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            #[cfg(target_os = "android")]
+                            {
+                                if !conn.attended_login_pending {
+                                    continue;
+                                }
+                                conn.attended_login_pending = false;
+                                if let Err(reason) = conn.open_attended_session() {
+                                    conn.send_login_error(reason).await;
+                                    break;
+                                }
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
+                            }
+                            #[cfg(target_os = "android")]
+                            if conn.authorized {
+                                conn.try_start_cm(conn.lr.my_id.clone(), conn.lr.my_name.clone(), true);
                             }
                             if conn.port_forward_socket.is_some() {
                                 break;
@@ -798,6 +824,9 @@ impl Connection {
                             }
                         }
                         ipc::Data::ChatMessage{text} => {
+                            if cfg!(target_os = "android") {
+                                continue;
+                            }
                             let mut misc = Misc::new();
                             misc.set_chat_message(ChatMessage {
                                 text,
@@ -808,9 +837,15 @@ impl Connection {
                             conn.send(msg_out).await;
                             conn.chat_unanswered = false;
                         }
+                        #[cfg(target_os = "android")]
+                        ipc::Data::SwitchPermission{name, enabled} => {
+                            if name == "keyboard" && conn.authorized && conn.attended_session_open {
+                                conn.switch_attended_control(enabled).await;
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
-                            // Android broadcasts these to every connection; only remote sessions use them.
                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
                                 continue;
                             }
@@ -999,9 +1034,15 @@ impl Connection {
                             conn.send(msg).await;
                         }
                         ipc::Data::VoiceCallResponse(accepted) => {
+                            if cfg!(target_os = "android") {
+                                continue;
+                            }
                             conn.handle_voice_call(accepted).await;
                         }
                         ipc::Data::CloseVoiceCall(_reason) => {
+                            if cfg!(target_os = "android") {
+                                continue;
+                            }
                             log::debug!("Close the voice call from the ipc.");
                             conn.close_voice_call().await;
                             // Notify the peer that we closed the voice call.
@@ -1280,6 +1321,10 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             try_stop_record_cursor_pos();
         }
+        #[cfg(target_os = "android")]
+        {
+            conn.services_subed = false;
+        }
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
     }
@@ -1540,6 +1585,11 @@ impl Connection {
 
     async fn on_open(&mut self, addr: SocketAddr) -> bool {
         log::debug!("#{} Connection opened from {}.", self.inner.id, addr);
+        #[cfg(target_os = "android")]
+        if !self.stream.is_secured() {
+            log::trace!("Closing an unencrypted Android inbound connection");
+            return false;
+        }
         if !self.check_whitelist(&addr).await {
             return false;
         }
@@ -1888,6 +1938,10 @@ impl Connection {
         if self.authorized {
             return true;
         }
+        #[cfg(target_os = "android")]
+        if !self.attended_session_open {
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -2137,7 +2191,7 @@ impl Connection {
         pi.username = username;
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
-            privacy_mode: privacy_mode::is_privacy_mode_supported(),
+            privacy_mode: !cfg!(target_os = "android") && privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             ..Default::default()
@@ -2402,6 +2456,69 @@ impl Connection {
 
     fn peer_keyboard_enabled(&self) -> bool {
         self.keyboard && !self.disable_keyboard
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_attended_session(&mut self) -> Result<(), &'static str> {
+        let id = self.inner.id();
+        {
+            let mut active = ATTENDED_SESSION.lock().unwrap();
+            if active.is_some() {
+                return Err("Another screen sharing session is active");
+            }
+            *active = Some(id);
+        }
+        self.attended_session_open = true;
+        let id = id.to_string();
+        if call_main_service_set_by_name("attended_session", Some(&id), Some("open")).is_ok()
+            && call_main_service_get_by_name("attended_session").is_ok_and(|owner| owner == id)
+        {
+            Ok(())
+        } else {
+            self.close_attended_session();
+            Err("Screen sharing is unavailable")
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn close_attended_session(&mut self) {
+        self.keyboard = false;
+        if self.attended_session_open {
+            let id = self.inner.id().to_string();
+            match call_main_service_set_by_name("attended_session", Some(&id), Some("close")) {
+                Ok(()) => self.attended_session_open = false,
+                Err(err) => log::warn!("Failed to close Android screen sharing session: {}", err),
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    async fn switch_attended_control(&mut self, enabled: bool) {
+        use hbb_common::rendezvous_proto::control_permissions::Permission::keyboard;
+        let blocked_by_policy = self.control_permissions.as_ref().is_some_and(|permissions| {
+            crate::get_control_permission(permissions.permissions, keyboard) == Some(false)
+        });
+        let enabled = enabled && !blocked_by_policy;
+        let id = self.inner.id().to_string();
+        let result = call_main_service_set_by_name(
+            "attended_control",
+            Some(&id),
+            Some(if enabled { "true" } else { "false" }),
+        );
+        if let Err(err) = &result {
+            log::warn!("Failed to change Android touch control: {}", err);
+        }
+        self.keyboard = enabled
+            && result.is_ok()
+            && call_main_service_get_by_name("attended_control").is_ok_and(|owner| owner == id);
+        self.send_permission(Permission::Keyboard, self.keyboard).await;
+    }
+
+    #[cfg(target_os = "android")]
+    fn forward_attended_pointer(&self, kind: &str, mask: i32, x: i32, y: i32) {
+        if let Err(err) = call_main_service_pointer_input(kind, mask, x, y, self.inner.id()) {
+            log::trace!("Failed to forward Android touch input: {}", err);
+        }
     }
 
     fn clipboard_enabled(&self) -> bool {
@@ -2773,6 +2890,9 @@ impl Connection {
         enable_prefix_option: &str,
         control_permissions: &Option<ControlPermissions>,
     ) -> bool {
+        if cfg!(target_os = "android") {
+            return false;
+        }
         use hbb_common::rendezvous_proto::control_permissions::Permission;
         if let Some(control_permissions) = control_permissions {
             let permission = match enable_prefix_option {
@@ -2958,6 +3078,10 @@ impl Connection {
             if matches!(msg.union.as_ref(), Some(message::Union::LoginRequest(_))) {
                 return true;
             }
+            #[cfg(target_os = "android")]
+            if !Self::is_attended_display_message(&msg) {
+                return true;
+            }
             if let Some(message) = self.authorized_scope_violation(&msg) {
                 return self.handle_authorized_scope_violation(message).await;
             }
@@ -2967,6 +3091,25 @@ impl Connection {
             if !self.check_login_scope(&lr).await {
                 return false;
             }
+            #[cfg(target_os = "android")]
+            {
+                if self.attended_login_pending {
+                    return true;
+                }
+                if lr.union.is_some() {
+                    self.send_login_error("Only screen sharing is allowed").await;
+                    return false;
+                }
+            }
+            #[cfg(target_os = "android")]
+            let lr = LoginRequest {
+                password: Default::default(),
+                hwid: Default::default(),
+                os_login: Default::default(),
+                trusted_device_v2_token: Default::default(),
+                trusted_device_v2_supported: false,
+                ..lr
+            };
             self.awaiting_2fa = false;
             self.trusted_device = None;
             if !self.authorized {
@@ -3099,7 +3242,8 @@ impl Connection {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            if cfg!(target_os = "android")
+                || (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3108,6 +3252,10 @@ impl Connection {
                     {
                         return keep_alive;
                     }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    self.attended_login_pending = true;
                 }
                 self.try_start_cm(lr.my_id, lr.my_name, false);
                 if hbb_common::get_version_number(&lr.version)
@@ -3258,11 +3406,10 @@ impl Connection {
                         return true;
                     }
                     #[cfg(target_os = "android")]
-                    if !self.peer_keyboard_enabled() {
-                        self.update_auto_disconnect_timer();
-                        return true;
+                    if self.peer_keyboard_enabled() && matches!(me.mask, 0 | 8 | 9 | 10) {
+                        self.forward_attended_pointer("mouse", me.mask, me.x, me.y);
                     }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    #[cfg(target_os = "ios")]
                     if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
                         log::debug!("call_main_service_pointer_input fail:{}", e);
                     }
@@ -3306,7 +3453,22 @@ impl Connection {
                         self.update_auto_disconnect_timer();
                         return true;
                     }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    #[cfg(target_os = "android")]
+                    if let Some(pointer_device_event::Union::TouchEvent(touch)) = pde.union {
+                        match touch.union {
+                            Some(touch_event::Union::PanStart(pan)) => {
+                                self.forward_attended_pointer("touch", 4, pan.x, pan.y);
+                            }
+                            Some(touch_event::Union::PanUpdate(pan)) => {
+                                self.forward_attended_pointer("touch", 5, pan.x, pan.y);
+                            }
+                            Some(touch_event::Union::PanEnd(pan)) => {
+                                self.forward_attended_pointer("touch", 6, pan.x, pan.y);
+                            }
+                            _ => {}
+                        }
+                    }
+                    #[cfg(target_os = "ios")]
                     if let Err(e) = match pde.union {
                         Some(pointer_device_event::Union::TouchEvent(touch)) => match touch.union {
                             Some(touch_event::Union::PanStart(pan_start)) => {
@@ -3343,64 +3505,6 @@ impl Connection {
                 }
                 #[cfg(any(target_os = "ios"))]
                 Some(message::Union::KeyEvent(..)) => {}
-                #[cfg(any(target_os = "android"))]
-                Some(message::Union::KeyEvent(mut me)) => {
-                    if self.is_authed_view_camera_conn() {
-                        return true;
-                    }
-                    if !self.peer_keyboard_enabled() {
-                        return true;
-                    }
-                    let key = match me.mode.enum_value() {
-                        Ok(KeyboardMode::Map) => {
-                            Some(crate::keyboard::keycode_to_rdev_key(me.chr()))
-                        }
-                        Ok(KeyboardMode::Translate) => {
-                            if let Some(key_event::Union::Chr(code)) = me.union {
-                                Some(crate::keyboard::keycode_to_rdev_key(code & 0x0000FFFF))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                    .filter(crate::keyboard::is_modifier);
-
-                    let is_press =
-                        (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some());
-
-                    if let Some(key) = key {
-                        if is_press {
-                            self.pressed_modifiers.insert(key);
-                        } else {
-                            self.pressed_modifiers.remove(&key);
-                        }
-                    }
-
-                    let mut modifiers = vec![];
-
-                    for key in self.pressed_modifiers.iter() {
-                        if let Some(control_key) = map_key_to_control_key(key) {
-                            modifiers.push(EnumOrUnknown::new(control_key));
-                        }
-                    }
-
-                    me.modifiers = modifiers;
-
-                    let encode_result = me.write_to_bytes();
-
-                    match encode_result {
-                        Ok(data) => {
-                            let result = call_main_service_key_event(&data);
-                            if let Err(e) = result {
-                                log::debug!("call_main_service_key_event fail: {}", e);
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("encode key event fail: {}", e);
-                        }
-                    }
-                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 Some(message::Union::KeyEvent(me)) => {
                     if self.is_authed_view_camera_conn() {
@@ -4992,6 +5096,17 @@ impl Connection {
     }
 
     async fn update_options(&mut self, o: &OptionMessage) {
+        #[cfg(target_os = "android")]
+        let attended_option = OptionMessage {
+            image_quality: o.image_quality,
+            custom_image_quality: o.custom_image_quality,
+            custom_fps: o.custom_fps,
+            supported_decoding: o.supported_decoding.clone(),
+            disable_keyboard: o.disable_keyboard,
+            ..Default::default()
+        };
+        #[cfg(target_os = "android")]
+        let o = &attended_option;
         log::info!("Option update: {:?}", o);
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
@@ -5442,6 +5557,8 @@ impl Connection {
     }
 
     async fn on_close(&mut self, reason: &str, lock: bool) {
+        #[cfg(target_os = "android")]
+        self.close_attended_session();
         if self.closed {
             return;
         }
@@ -5486,6 +5603,8 @@ impl Connection {
 
     // The `reason` should be consistent with `check_if_retry` if not empty
     async fn send_close_reason_no_retry(&mut self, reason: &str) {
+        #[cfg(target_os = "android")]
+        self.close_attended_session();
         let mut misc = Misc::new();
         if reason.is_empty() {
             misc.set_close_reason("Closed manually by the peer".to_string());
@@ -6161,6 +6280,27 @@ impl Connection {
             Some(message::Union::Misc(misc)) => {
                 matches!(misc.union.as_ref(), Some(misc::Union::CloseReason(_)))
             }
+            _ => false,
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn is_attended_display_message(msg: &Message) -> bool {
+        match msg.union.as_ref() {
+            Some(message::Union::MouseEvent(_))
+            | Some(message::Union::PointerDeviceEvent(_))
+            | Some(message::Union::TestDelay(_)) => true,
+            Some(message::Union::Misc(misc)) => matches!(
+                misc.union.as_ref(),
+                Some(misc::Union::SwitchDisplay(_))
+                    | Some(misc::Union::CaptureDisplays(_))
+                    | Some(misc::Union::RefreshVideo(_))
+                    | Some(misc::Union::RefreshVideoDisplay(_))
+                    | Some(misc::Union::VideoReceived(_))
+                    | Some(misc::Union::Option(_))
+                    | Some(misc::Union::AutoAdjustFps(_))
+                    | Some(misc::Union::MessageQuery(_))
+            ),
             _ => false,
         }
     }
@@ -6905,6 +7045,20 @@ impl Default for PortableState {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.close_attended_session();
+            if self.services_subed {
+                if let Some(server) = self.server.upgrade() {
+                    server.write().unwrap().remove_connection(&self.inner);
+                }
+            }
+            let mut active = ATTENDED_SESSION.lock().unwrap();
+            if *active == Some(self.inner.id()) {
+                *active = None;
+            }
+        }
+
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 
@@ -7743,6 +7897,41 @@ mod test {
             set(&mut option);
             misc.set_option(option);
         })
+    }
+
+    #[test]
+    fn attended_android_session_accepts_display_and_pointer_messages() {
+        let cases = [
+            (msg(|m| m.set_mouse_event(MouseEvent::new())), true),
+            (
+                msg(|m| m.set_pointer_device_event(PointerDeviceEvent::new())),
+                true,
+            ),
+            (misc_msg(|m| m.set_refresh_video(true)), true),
+            (msg(|m| m.set_key_event(KeyEvent::new())), false),
+            (msg(|m| m.set_clipboard(Clipboard::new())), false),
+            (msg(|m| m.set_file_action(FileAction::new())), false),
+            (
+                msg(|m| m.set_voice_call_request(VoiceCallRequest::new())),
+                false,
+            ),
+            (
+                msg(|m| m.set_screenshot_request(ScreenshotRequest::new())),
+                false,
+            ),
+            (
+                misc_msg(|m| m.set_toggle_privacy_mode(TogglePrivacyMode::new())),
+                false,
+            ),
+        ];
+        for (message, allowed) in cases {
+            assert_eq!(
+                Connection::is_attended_display_message(&message),
+                allowed,
+                "{}",
+                Connection::message_family(&message),
+            );
+        }
     }
 
     fn assert_scopes(

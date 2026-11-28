@@ -23,7 +23,6 @@ import android.view.KeyEvent as KeyEventAndroid
 import android.view.ViewConfiguration
 import android.graphics.Rect
 import android.media.AudioManager
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
 import android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
 import android.view.inputmethod.EditorInfo
@@ -80,6 +79,7 @@ class InputService : AccessibilityService() {
     }
 
     private fun notifyInputState() {
+        if (!isOpen) MainService.revokeLocalAttendedControl()
         // The Flutter UI may not be running to forward this, e.g. when enabled from system settings.
         FFI.setInputServiceOpen(isOpen)
         val inputState = isOpen.toString()
@@ -772,18 +772,20 @@ class InputService : AccessibilityService() {
 
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            MainService.onAttendedWindowsChanged()
+        }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         ctx = this
         notifyInputState()
-        val info = AccessibilityServiceInfo()
+        val info = serviceInfo
         if (Build.VERSION.SDK_INT >= 33) {
-            info.flags = FLAG_INPUT_METHOD_EDITOR or FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        } else {
-            info.flags = FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            info.flags = info.flags or FLAG_INPUT_METHOD_EDITOR
         }
+        info.flags = info.flags or FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         setServiceInfo(info)
         fakeEditTextForTextStateCalculation = EditText(this)
         // Size here doesn't matter, we won't show this view.
